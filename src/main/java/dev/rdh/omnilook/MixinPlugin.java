@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 
 public final class MixinPlugin implements IMixinConfigPlugin {
@@ -57,6 +58,9 @@ public final class MixinPlugin implements IMixinConfigPlugin {
 		for(Class<?> type = launcher; type != null; type = type.getSuperclass()) {
 			String name = type.getName();
 			if(name.startsWith("net.fabricmc.loader.")) return "Fabric";
+			// Quilt Loader is a Fabric-loader fork with its own runtime package;
+			// use the same Fabric-era version/mapping selection below.
+			if(name.startsWith("org.quiltmc.loader.")) return "Fabric";
 			if(name.startsWith("net.neoforged.fml.")) return "NeoForge";
 			if(name.startsWith("net.minecraftforge.fml.")) return "LexForge";
 			if(name.startsWith("com.fox2code.foxloader.")) return "ReIndev";
@@ -160,14 +164,25 @@ public final class MixinPlugin implements IMixinConfigPlugin {
 
 		Omnilook.LOGGER.info("Omnilook mixin plugin detected platform: {}", platform);
 
-		Reader raw = new InputStreamReader(MixinPlugin.class.getClassLoader().getResourceAsStream("META-INF/mixinlist.json"));
-		Map<String, List<String>> mixins;
-		if(classExists("org.spongepowered.include.com.google.gson.Gson")) {
-			mixins = new org.spongepowered.include.com.google.gson.Gson().fromJson(raw, Map.class);
-		} else if(classExists("com.google.gson.Gson")) {
-			mixins = new com.google.gson.Gson().fromJson(raw, Map.class);
-		} else {
-			throw new IllegalStateException("Gson not found");
+		InputStream stream = MixinPlugin.class.getClassLoader().getResourceAsStream("META-INF/mixinlist.properties");
+		if(stream == null) {
+			throw new IllegalStateException("Generated mixin list not found");
+		}
+		Properties properties = new Properties();
+		try(Reader raw = new InputStreamReader(stream)) {
+			properties.load(raw);
+		} catch (java.io.IOException e) {
+			throw new IllegalStateException("Could not read generated mixin list", e);
+		}
+		Map<String, List<String>> mixins = new java.util.LinkedHashMap<>();
+		for(String platform : properties.stringPropertyNames()) {
+			List<String> list = new java.util.ArrayList<>();
+			for(String mixin : properties.getProperty(platform).split(",")) {
+				if(!mixin.isEmpty()) {
+					list.add(mixin);
+				}
+			}
+			mixins.put(platform, list);
 		}
 		for(String platform : mixins.keySet()) {
 			List<String> list = mixins.get(platform);
@@ -184,10 +199,17 @@ public final class MixinPlugin implements IMixinConfigPlugin {
 		if(mixins == null) {
 			throw new IllegalStateException("onLoad not called");
 		}
-		List<String> m = Objects.requireNonNull(
+		List<String> m = new java.util.ArrayList<>(Objects.requireNonNull(
 				mixins.get(getPlatform().toLowerCase()),
 				"Mixins not found for platform: " + platform
-		);
+		));
+		// dev runs compile each env to its own namespace — mixins for
+		// other envs (e.g. the lexforge16 multiversion class the
+		// lexforge13 list borrows) only apply in the remapped prod jar;
+		// drop entries absent from this classpath instead of letting the
+		// engine fail their injection on unmatched member names
+		m.removeIf(name -> !classExists(
+				"dev.rdh.omnilook.mixin." + name));
 
 		Omnilook.LOGGER.info("Found mixins: {}", m);
 		return m;

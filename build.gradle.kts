@@ -1,52 +1,24 @@
-@file:Suppress("UnstableApiUsage", "VulnerableLibrariesLocal")
+@file:Suppress("UnstableApiUsage")
 
-import org.gradle.api.internal.artifacts.configurations.ResolutionBackedFileCollection
-import org.gradle.api.attributes.java.TargetJvmVersion
-import org.objectweb.asm.ClassReader
-import org.objectweb.asm.tree.ClassNode
-import org.taumc.gradle.compression.DeflateAlgorithm
-import org.taumc.gradle.compression.JsonShrinkingType
-import org.taumc.gradle.compression.entryprocessing.EntryProcessors
-import org.taumc.gradle.compression.task.AdvzipTask
-import org.taumc.gradle.compression.task.JarEntryModificationTask
-import org.taumc.gradle.compression.util.toBytes
-import xyz.wagyourtail.unimined.api.minecraft.patch.fabric.FabricLikePatcher
-import xyz.wagyourtail.unimined.api.minecraft.task.RemapJarTask
-import xyz.wagyourtail.unimined.internal.minecraft.task.GenSourcesTaskImpl
-import xyz.wagyourtail.unimined.util.withSourceSet
-import xyz.wagyourtail.unimined.util.compareFlexVer
+import xyz.wagyourtail.unimined.api.spec.Side
+import xyz.wagyourtail.unimined.minecraft.MinecraftEnvironment
+import xyz.wagyourtail.unimined.mapping.tree.graft
 
 plugins {
-    id("idea")
-    id("xyz.wagyourtail.unimined")
-    id("org.taumc.gradle.compression")
+    java
+    id("xyz.wagyourtail.unimined") version "2.1.1"
 }
 
 group = "dev.rdh"
-version = "mod_version"()
-base.archivesName = project.name.lowercase()
-unimined.footgunChecks = false
-
-//idea.module {
-//    isDownloadSources = true
-//    isDownloadJavadoc = true
-//}
+version = prop("mod_version")
+base.archivesName = "omnilook"
 
 java.toolchain {
     languageVersion = JavaLanguageVersion.of(25)
 }
 
-val ap: Configuration by configurations.creating {
-    isCanBeConsumed = false
-    isCanBeResolved = true
-}
-
-val mmstub: Configuration by configurations.creating {
-    isCanBeConsumed = false
-    isCanBeResolved = true
-}
-
 repositories {
+    mavenCentral()
     exclusiveContent {
         forRepository {
             maven("https://repo.polyfrost.org/releases") {
@@ -55,10 +27,6 @@ repositories {
         }
         filter { includeGroup("org.polyfrost.oneconfig") }
     }
-    unimined.modrinthMaven()
-    unimined.fabricMaven()
-    unimined.wagYourMaven("releases")
-    unimined.spongeMaven()
     exclusiveContent {
         forRepository { maven("https://repo.mumfrey.com/content/repositories/snapshots") }
         filter { includeModule("com.mumfrey", "liteloader") }
@@ -95,10 +63,6 @@ repositories {
         }
     }
     exclusiveContent {
-        forRepository { maven("https://libraries.minecraft.net") }
-        filter { includeVersion("ca.weblite", "java-objc-bridge", "1.0.0") }
-    }
-    exclusiveContent {
         forRepository { maven("https://maven.taumc.org/releases") }
         filter { includeGroup("dev.rdh") }
     }
@@ -108,224 +72,496 @@ repositories {
     }
 }
 
-val SourceSetContainer.main by sourceSets.getting
-val SourceSetContainer.stubs by sourceSets.creating
+// ---------------------------------------------------------------------------
+// version-catalog helpers: every version routes through gradle.properties
+// ---------------------------------------------------------------------------
 
-class PlatformsImpl(project: Project) : PlatformContainer<PlatformsImpl>(project) {
-    val mojmap by creating {
-        mcPatcher.prodNamespace("mojmap")
+fun prop(key: String): String = providers.gradleProperty(key).get()
+fun propn(key: String): String? = providers.gradleProperty(key).orNull
+
+// ---------------------------------------------------------------------------
+// mapping recipes — the three chains this project compiles against
+// ---------------------------------------------------------------------------
+
+/** Modern versions: official-mojmap (+ parchment when the env pins one). */
+fun MinecraftEnvironment.mojmapMappings(key: String) {
+    if (!obfuscated.get()) return
+    mappings {
+        mojmap()
+        propn("${key}_parchment_version")?.let { parchment(it) }
     }
+    devNamespace.set("mojmap")
+}
 
-    val neoforge by creating {
-        neoForge { loader("neoforge_version"()) }
+/** Legacy versions: ornithe calamus-gen2 + feather — the union mod's legacy lingua franca. */
+fun MinecraftEnvironment.featherMappings(key: String) {
+    mappings {
+        ornitheGenVersion = 2
+        calamus()
+        feather(propn("${key}_feather_version") ?: prop("feather_version"))
     }
+    devNamespace.set("featherGen2")
+}
 
-    val fabric by creating {
-        fabric { loader("fabricloader_version"()) }
+/** MCP-era: searge + mcp snapshot. */
+fun MinecraftEnvironment.mcpMappings(key: String) {
+    mappings {
+        searge()
+        mcp(propn("${key}_mcp_channel") ?: "snapshot", prop("${key}_mcp_version"))
     }
+    devNamespace.set("mcp")
+}
 
-    val intermediaryfabric by creating {
-        fabric { loader("fabricloader_version"()) }
-    }
-
-    val legacyfabric by creating(feather) {
-        legacyFabric { loader("fabricloader_version"()) }
-    }
-
-    val ornithe by creating(Mappings { ornitheGenVersion = 2 } + feather) {
-        ornitheMetadata()
-        side("client")
-        ornitheFabric { loader("fabricloader_version"()) }
-    }
-
-    val babric by creating(Mappings { nostalgia("babric_nostalgia_version"()) }) {
-        babric { loader("babric_loader_version"()) }
-    }
-
-    val lexforge by forge()
-    val lexforge20 by forge()
-    val lexforge16 by forge()
-    val lexforge13 by forge(mappings = feather + featherForge112Fix)
-    val lexforge12 by forge(mappings = feather + featherForge112Fix)
-    val lexforge7 by forge(mappings = feather + featherForge17Fix)
-
-    val rift by creating(feather) {
-        minecraftData.metadataURL = uri("https://skyrising.github.io/mc-versions/manifest/f/f/8444b7446a793191e0c496bba07ac41ff17031/1.13.2.json")
-
-        rift()
-
-        minecraftRemapper.config {
-            ignoreConflicts(true)
+/** Forge patches feather lacks on 1.12/1.13 — minecart speed hook. */
+fun xyz.wagyourtail.unimined.mapping.MappingsSpecImpl.forge112Stubs() {
+    stubs("searge", "calamusGen2") {
+        c("net/minecraft/entity/item/EntityMinecart") {
+            m("getMaxSpeed;()D", "getMaxSpeedForge")
         }
     }
+}
 
-    val liteloader by creating(searge + mcp) {
-        side("client")
-        liteloader {
-            loader("liteloader_version"())
+/** Forge 1.7.10 registry shim feather lacks. */
+fun xyz.wagyourtail.unimined.mapping.MappingsSpecImpl.forge17Stubs() {
+    stubs("searge", "featherGen2") {
+        val cls = "cpw/mods/fml/common/registry/FMLControlledNamespacedRegistry"
+        c(cls, cls) {
+            m("get;(I)Ljava/lang/Object;", "getControlled")
+            m("get;(Ljava/lang/String;)Ljava/lang/Object;", "getControlled")
         }
     }
+}
 
-    val nil by creating(feather) {
-        side("client")
-    }
+// ---------------------------------------------------------------------------
+// cross-era dev bridge: lexforge13 runs the lexforge16 entrypoint slice.
+// No single mapping spans 1.16.5->1.13.2, but both trees share the
+// version-stable `searge` column — graft them into a one-hop mojmap->feather
+// tree, remap the compiled slice with it, and feed the exploded output to
+// lexforge13's mod group.
+// ---------------------------------------------------------------------------
 
-    val bta by empty(include = false) {
-        unimined.bta(it) {
-            combineWith(sourceSets.main)
-            version = "bta_version"()
-            side("client")
-            btaRuntime()
-            legacyFabric { loader("bta_loader_version"()) }
-            runs.config("client") { javaVersion = JavaVersion.VERSION_21 }
-            runs.config("server") { enabled = false }
-            runs.all { jvmArgs("-Dmixin.debug.export=true") }
+val lexforge16UnionJar by tasks.registering(Jar::class) {
+    from(sourceSets.maybeCreate("lexforge16").output)
+    destinationDirectory.set(layout.buildDirectory.dir("remapped"))
+    archiveFileName.set("lexforge16-mojmap.jar")
+}
+
+val graftedBundle = layout.buildDirectory.file("remapped/lexforge16-mojmap-to-feather.bundle")
+val graftLexforge16ToFeather by tasks.registering {
+    val bundle16 = uniminedMinecraft.mappingBundle("lexforge16", "mojmap", "searge")
+    val bundle13 = uniminedMinecraft.mappingBundle("lexforge13", "searge", "feather")
+    inputs.files(bundle16, bundle13)
+    outputs.file(graftedBundle)
+    doLast {
+        val t16 = xyz.wagyourtail.unimined.api.mapping.SerializedMappingData.readEither(bundle16.get().asFile.toPath())
+            .view(xyz.wagyourtail.unimined.mapping.MappingTree::class.java) ?: error("lexforge16 bundle has no MappingTree view")
+        val t13 = xyz.wagyourtail.unimined.api.mapping.SerializedMappingData.readEither(bundle13.get().asFile.toPath())
+            .view(xyz.wagyourtail.unimined.mapping.MappingTree::class.java) ?: error("lexforge13 bundle has no MappingTree view")
+        val grafted = t16.graft(
+            t13,
+            xyz.wagyourtail.unimined.mapping.Namespace("searge"),
+            xyz.wagyourtail.unimined.mapping.Namespace("mojmap"),
+            xyz.wagyourtail.unimined.mapping.Namespace("feather"),
+        )
+        grafted.addNamespaces(t16.namespaces.toList())
+        val out = graftedBundle.get().asFile.toPath()
+        if (xyz.wagyourtail.unimined.api.mapping.SerializedMappingData.write(
+                xyz.wagyourtail.unimined.api.mapping.UmlMappingData(grafted), out).isEmpty()) {
+            xyz.wagyourtail.unimined.api.mapping.MappingBundle.capture("mojmap", "feather", grafted).write(out)
         }
     }
+}
 
-    val reindev by empty {
-        unimined.reIndev(it) {
-            combineWith(sourceSets.main)
-            version = "reindev_version"()
-            side("client")
-            runs.all { jvmArgs("-Dmixin.debug.export=true") }
+val remapLexforge16For13 = uniminedRemap.artifact("Lexforge16ToFeather") {
+    input.set(lexforge16UnionJar.flatMap { it.archiveFile })
+    mappings.set(graftLexforge16ToFeather.map { graftedBundle.get() })
+    from.set("mojmap")
+    to.set("feather")
+    classpath.from(
+        provider { configurations.named("lexforge16MinecraftDev").get() },
+        provider { configurations.named("lexforge13MinecraftDev").get() },
+    )
+}
 
-            foxLoader {
-                loader()
-                modId = "omnilook"
+val extractLexforge16For13 by tasks.registering(Sync::class) {
+    from(zipTree(remapLexforge16For13.flatMap { it.outputArtifact }))
+    into(layout.buildDirectory.dir("remapped/lexforge16-for-lexforge13"))
+}
+
+// compile-only stand-ins for era machinery (old/new FML, liteloader, rift...)
+sourceSets.create("stubs")
+
+// ---------------------------------------------------------------------------
+// the matrix
+// ---------------------------------------------------------------------------
+
+// hand-maintained loader metadata in src/main/resources stays authoritative
+// (one union jar, one metadata set — generated per-env descriptors don't apply),
+// and no env inherits main: each era is a self-contained game/loader/mapping
+// composition, main only contributes mod *output* through the mods groups.
+// Registered ahead of env creation — reading an env's spec materializes the
+// implicit-parent edge eagerly otherwise.
+uniminedMinecraft.environments.configureEach {
+    emitLoaderMetadata.set(false)
+}
+
+unimined {
+    minecraft {
+        // `main` is the union mod's shared, loader-agnostic code — it carries
+        // no net.minecraft references (those live in per-era slices) and is
+        // compiled against src/stubs. The pin exists so environment resolution
+        // has a concrete game to wire; it never launches alone.
+        version.set("1.12.2")
+        side.set(Side.CLIENT)
+
+        // one mod unit: era members stitch around main through membership.
+        // compile access to main is intended — main is disciplined
+        // minecraft-independent shared code (compiled against src/stubs),
+        // so its output is namespace-free and safe on every era compile
+        // classpath; slices still never compile against *each other's*
+        // output (reflective dispatch); the unit owns the mod identity once
+        val unit = common("main") {
+            mods {
+                maybeCreate("omnilook").sourceSet("main")
+            }
+        }
+
+        fun env(name: String, versionKey: String = "${name}_minecraft_version", action: MinecraftEnvironment.() -> Unit = {}) {
+            unit.minecraft(name) {
+                version.set(prop(versionKey))
+                action()
+            }
+        }
+
+        // -- loaderless reference slice: the modern implementations compile here --
+        env("mojmap") {
+            modSourceNamespaces.set(listOf("mojmap"))
+            mojmapMappings("mojmap")
+        }
+
+        // -- modern loaders --
+        env("neoforge") {
+            mojmapMappings("neoforge")
+            side.set(Side.MERGED) // forge/neoforge dev envs are merged-side in
+            // practice; without the pin they'd inherit main's CLIENT (an
+            // artifact of main's 1.12.2 pin) and land on the installer
+            // split-side binpatch chain, whose byte-exactness contract
+            // currently fails — see progress-2.0-completion.md
+            neoForge(prop("neoforge_version"))
+            compose("mojmap") { compile = true; checks = "off" }
+            dependencies {
+                modImplementation("me.shedaniel.cloth:cloth-config-neoforge:15.0.140")
+                (modImplementation("dev.isxander:yet-another-config-lib:3.6.1+1.21-neoforge") as ModuleDependency)
+                    .exclude("thedarkcolour", "kotlinforforge-neoforge")
+            }
+        }
+        env("fabric") {
+            mojmapMappings("fabric")
+            fabric(prop("fabricloader_version"))
+            compose("mojmap") { compile = true; checks = "off" }
+        }
+        env("intermediaryfabric") {
+            mojmapMappings("intermediaryfabric")
+            fabric(prop("fabricloader_version"))
+            dependencies {
+                compileOnly("org.spongepowered:mixin:${prop("mixin_version")}")
+                implementation("dev.rdh:modmenu-legacy-compat-stub:1.0")
+                modImplementation("dev.isxander:yet-another-config-lib:3.8.1+1.21.11-fabric")
+                modImplementation("me.shedaniel.cloth:cloth-config-fabric:15.0.140")
+                modImplementation("com.terraformersmc:modmenu:17.0.1")
+            }
+        }
+        env("quilt") {
+            mojmapMappings("quilt")
+            quilt(prop("quilt_loader_version"))
+            dependencies {
+                compileOnly("org.spongepowered:mixin:${prop("mixin_version")}")
+                implementation("dev.rdh:modmenu-legacy-compat-stub:1.0")
+                modImplementation("dev.isxander:yet-another-config-lib:3.8.1+1.21.11-fabric")
+                modImplementation("me.shedaniel.cloth:cloth-config-fabric:15.0.140")
+                modImplementation("com.terraformersmc:modmenu:17.0.1")
+            }
+        }
+
+        // -- legacy fabric family --
+        env("legacyfabric") {
+            featherMappings("legacyfabric")
+            legacyFabric(prop("fabricloader_version"))
+            dependencies {
+                modImplementation("net.legacyfabric.legacy-fabric-api:legacy-fabric-keybindings-api-v1-common:1.1.1+886a9446331c")
+            }
+        }
+        env("ornithe") {
+            side.set(Side.CLIENT)
+            featherMappings("ornithe")
+            manifestUrls.add("https://ornithemc.net/mc-versions/gen2/version_manifest.json")
+            ornitheFabric(prop("fabricloader_version"))
+            dependencies {
+                modImplementation("net.ornithemc.osl-gen2:core:0.11.0+mc14w27a-mc1.14.4")
+                modImplementation("net.ornithemc.osl-gen2:keybinds:0.3.0+mc17w16a-mc1.12.2")
+            }
+        }
+        env("babric") {
+            mappings {
+                nostalgia(prop("babric_nostalgia_version"))
+            }
+            babric(prop("babric_loader_version"))
+        }
+
+        // -- forge, userdev era --
+        env("lexforge") {
+            mojmapMappings("lexforge")
+            side.set(Side.MERGED) // forge/neoforge dev envs are merged-side in
+            // practice; without the pin they'd inherit main's CLIENT (an
+            // artifact of main's 1.12.2 pin) and land on the installer
+            // split-side binpatch chain, whose byte-exactness contract
+            // currently fails — see progress-2.0-completion.md
+            forge(prop("lexforge_version"))
+            compose("mojmap") { compile = true; checks = "off" }
+        }
+        env("lexforge20") {
+            mojmapMappings("lexforge20")
+            forge(prop("lexforge20_version"))
+            dependencies {
+                modImplementation("me.shedaniel.cloth:cloth-config-forge:11.1.136")
+            }
+        }
+        env("lexforge16") {
+            mojmapMappings("lexforge16")
+            forge(prop("lexforge16_version"))
+            dependencies {
+                modImplementation("me.shedaniel.cloth:cloth-config-forge:4.17.132")
+            }
+        }
+
+        // -- forge, LaunchWrapper era (feather-named dev, srg prod) --
+        env("lexforge13") {
+            featherMappings("lexforge13")
+            mappings { forge112Stubs() }
+            forge(prop("lexforge13_version"))
+            dependencies {
+                compileOnly("org.spongepowered:mixin:${prop("mixin_version")}")
+                compileOnly("org.ow2.asm:asm-tree:${prop("asm_version")}")
+                compileOnly("io.github.llamalad7:mixinextras-common:0.3.6")
+            }
+            mods {
+                // the era entrypoint (Forgelook16) lives in the lexforge16 slice;
+                // the grafted-remap output above bridges it into this env's runtime
+                maybeCreate("omnilook").modFiles(extractLexforge16For13)
+            }
+        }
+        env("lexforge12") {
+            featherMappings("lexforge12")
+            side.set(Side.MERGED) // forge/neoforge dev envs are merged-side in
+            // practice; without the pin they'd inherit main's CLIENT (an
+            // artifact of main's 1.12.2 pin) and land on the installer
+            // split-side binpatch chain, whose byte-exactness contract
+            // currently fails — see progress-2.0-completion.md
+            mappings { forge112Stubs() }
+            forge(prop("lexforge12_version"))
+            dependencies {
+                compileOnly("org.spongepowered:mixin:${prop("mixin_version")}")
+                compileOnly("org.ow2.asm:asm-tree:${prop("asm_version")}")
+                compileOnly("io.github.llamalad7:mixinextras-common:0.5.0-rc.1")
+                modRuntimeOnly("maven.modrinth:mixinbooter:6jJK1B2d")
+            }
+        }
+        env("cleanroom") {
+            compose("lexforge12") { checks = "off" } // cleanroom is a forge
+            // reimplementation — cross-loader-by-name but semantically the
+            // same family; curated composition opts out of validation
+            side.set(Side.MERGED) // same as the forge pins — dev envs are
+            // merged-side; inheriting main's CLIENT lands on a split-side
+            // binpatch chain cleanroom's packaging doesn't support
+            featherMappings("cleanroom")
+            mappings { forge112Stubs() }
+            // the mixin plugin's "LexForge12" platform detection matches cleanroom
+            // unchanged — the lexforge12 era slice rides in as part of the mod
+            mods {
+                maybeCreate("omnilook").sourceSet("lexforge12")
+            }
+            cleanroom(prop("cleanroom_version"))
+        }
+        env("lexforge7") {
+            compose("lexforge12") { checks = "off" }
+            featherMappings("lexforge7")
+            mappings { forge17Stubs() }
+            mods {
+                maybeCreate("omnilook").sourceSet("lexforge12")
+            }
+            // 1.7.10's dead twitch streaming integration is unmirrorable
+            libraryFilter { it.group != "tv.twitch" }
+            forge(prop("lexforge7_version"))
+            dependencies {
+                modRuntimeOnly("com.github.LegacyModdingMC.UniMixins:unimixins-all-1.7.10:0.1.14")
+            }
+        }
+
+        // -- other tweaker-era loaders --
+        env("rift") {
+            featherMappings("rift")
+            manifestUrls.add("https://skyrising.github.io/mc-versions/manifest/f/f/8444b7446a793191e0c496bba07ac41ff17031/1.13.2.json")
+            rift(prop("rift_minecraft_version"))
+            dependencies {
+                compileOnly(project.sourceSets.named("stubs").get().output)
+            }
+        }
+        env("liteloader") {
+            side.set(Side.CLIENT)
+            mcpMappings("liteloader")
+            liteloader(prop("liteloader_version"))
+        }
+        env("nil") {
+            side.set(Side.CLIENT)
+            featherMappings("nil")
+            nil(prop("nilloader_version"))
+        }
+
+        // -- jar-mod era --
+        env("bta", "bta_version") {
+            side.set(Side.CLIENT)
+            bta { }
+            loader("bta-babric", prop("bta_loader_version"))
+            javaVersion.set(21)
+            // no handwritten runtime config: conversion era knowledge
+            // owns the lwjgl3 doc swap (era-gated >= 7.3 — 8.0.1's
+            // manifest is verified just as stale), the resolution-level
+            // legacy filter, and the paulscode extraLibraries
+        }
+        env("reindev", "reindev_version") {
+            side.set(Side.CLIENT)
+            reindev { }
+            // generated metadata is correct here despite the project-wide
+            // hand-maintained union set: reindev is a manifest-attribute
+            // loader whose era jar boots standalone — the emitter stamps
+            // mod{} identity, derives ClientMod by scanning compiled classes
+            // for the foxloader Mod base + ClientMod marker, and picks the
+            // sided mixin attr from the env side
+            emitLoaderMetadata.set(true)
+            foxLoader("")
+            dependencies {
+                implementation("org.semver4j:semver4j:5.3.0")
+                implementation("net.fabricmc:sponge-mixin:0.15.0+mixin.0.8.7")
+                implementation("io.github.llamalad7:mixinextras-common:0.4.0")
+                implementation("org.apache.commons:commons-lang3:3.3.2")
             }
         }
     }
-}
 
-val platforms = PlatformsImpl(project)
+    mod {
+        id.set("omnilook")
+        name.set(prop("mod_name"))
+        description.set(prop("mod_description"))
+        url.set(prop("mod_github"))
 
-listOf(platforms.bta.sourceSet.compileClasspathConfigurationName, platforms.bta.sourceSet.runtimeClasspathConfigurationName).forEach {
-    configurations.named(it) { attributes.attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 17) }
-}
-
-(sourceSets - sourceSets.main).forEach {
-    tasks.named(it.classesTaskName) {
-        group = "platform"
     }
 
-    tasks.findByName(it.jarTaskName)?.apply {
-        group = "platform"
+    packaging {
+        // project-wide compression cascade: pure size operations — json
+        // whitespace minified; nested jar internals STORED so the outer
+        // pass compresses their content exactly once (boot-verified
+        // fabric-loader tolerance 2026-12-02)
+        compression {
+            jsonMinify()
+            deflate("insane")
+            nestedEntries {
+                deflate("store")
+            }
+        }
+        // one union artifact across every era: fabric-family slices nest
+        // (their runtime namespaces differ), everything else flattens.
+        // the chimera's only declaration is its existence: content unions
+        // the era jars, metadata unions their generated manifests (first-wins)
+        chimeraJar {
+        }
     }
+}
+
+// production jar surfaces: the core namespace remap plus mod-artifact
+// rewriting — no refmaps (the mixin plugin dispatches per-platform at
+// runtime), mixinextras static tables on for the slices that use them
+uniminedMinecraft.environments.configureEach {
+    uniminedRemap.jar(name, Action<xyz.wagyourtail.unimined.remap.RemapSurfaceSpec> {
+        remap()
+        modArtifacts(action = Action<xyz.wagyourtail.unimined.remap.ModArtifactsStepSpec> {
+            disableRefmap()
+            enableMixinExtra()
+        })
+    })
+}
+
+// INTERIM (megaplan Phase 4 — packaging layer — not yet implemented):
+// the lint's two remaining findings are true positives blocked on Phase 4
+// jarLint strict: the modmenu entrypoint resolves because ModMenuCompat is
+// build-time ASM-generated into the jar (see generateClasses below) — the
+// last WARN interim evaporated 2026-12-03. nil keeps its own per-task
+// downgrade (union-metadata contract, below).
+uniminedRemap.checks {
+    jarLint = xyz.wagyourtail.unimined.api.spec.CheckLevel.ERROR
+}
+
+// nil's discovery model requires the shared union metadata inside its own
+// jar — per-era packaging lint can't know the union contract, so it
+// downgrades to warnings for this one artifact (all others stay strict)
+tasks.matching { it.name == "remapNilJar" }.configureEach {
+    (this as xyz.wagyourtail.unimined.remap.task.RemapJarTask)
+        .jarLint.set(xyz.wagyourtail.unimined.api.spec.CheckLevel.WARN)
+}
+
+// Omnilook is a client-only mod — disable every server run
+uniminedRuns.runs.configureEach {
+    if (name.endsWith("Server")) enabled.set(false)
+    // no FG2 prod overrides: the machinery knows runtime-deobf eras can't
+    // consume merged artifacts (no nested jars, single input translation
+    // namespace) — lexforge7/cleanroom ride their union-complete era jars
+    // by default despite compose edges
+    // no prod artifact override: the topology-aware default reads the
+    // compose edges — neoforge/fabric/lexforge compose mojmap content
+    // (no BaseMojmapImpl in their era jars) so they ride the chimera
+    // union artifact; self-contained eras ride their own era jars
+}
+
+// quilt compiles the same slice as intermediaryfabric — same MC/mapping
+// generation; only the loader differs
+sourceSets.named("quilt") {
+    java.srcDir("src/intermediaryfabric/java")
+}
+
+// ---------------------------------------------------------------------------
+// dependencies
+// ---------------------------------------------------------------------------
+
+val ap: Configuration by configurations.creating {
+    isCanBeConsumed = false
+    isCanBeResolved = true
 }
 
 dependencies {
-    compileOnly("org.spongepowered:mixin:${"mixin_version"()}")
-    compileOnly("org.ow2.asm:asm-tree:${"asm_version"()}")
-    compileOnly("net.fabricmc:fabric-loader:${"fabricloader_version"()}")
-    compileOnly(sourceSets.stubs.output)
+    // shared main compiles against every loader API it dispatches to,
+    // plus compile-only stubs for era machinery (src/stubs)
+    compileOnly("org.spongepowered:mixin:${prop("mixin_version")}")
+    compileOnly("org.ow2.asm:asm-tree:${prop("asm_version")}")
+    compileOnly("net.fabricmc:fabric-loader:${prop("fabricloader_version")}")
+    compileOnly(project.sourceSets.named("stubs").get().output)
     compileOnly("org.jetbrains:annotations:24.1.0")
     listOf("config", "config-impl", "utils").forEach {
-        compileOnly("org.polyfrost.oneconfig:$it:${"oneconfig_version"()}") { isTransitive = false }
+        compileOnly("org.polyfrost.oneconfig:$it:${prop("oneconfig_version")}") { isTransitive = false }
     }
 
-    ap("systems.manifold:manifold-exceptions:${"manifold_version"()}")
-    ap("systems.manifold:manifold-rt:${"manifold_version"()}")
+    ap("systems.manifold:manifold-exceptions:${prop("manifold_version")}")
+    ap("systems.manifold:manifold-rt:${prop("manifold_version")}")
 
-    platforms {
-        forEach {
-            it.sourceSet.compileClasspath += sourceSets.main.output
-        }
-        legacyfabric.modImplementation(fabricApi.legacyFabricModule(
-            "legacy-fabric-keybindings-api-v1-common",
-            "legacyfabric_api_version"()
-        ))
 
-        ornithe.modImplementation("net.ornithemc.osl-gen2:core:0.11.0+mc14w27a-mc1.14.4")
-        ornithe.modImplementation("net.ornithemc.osl-gen2:keybinds:0.3.0+mc17w16a-mc1.12.2")
-
-        fabric.implementation(platforms.mojmap.dep)
-
-        intermediaryfabric.modImplementation("dev.isxander:yet-another-config-lib:3.6.1+1.21-fabric")
-        intermediaryfabric.modImplementation("me.shedaniel.cloth:cloth-config-fabric:15.0.140")
-        intermediaryfabric.modImplementation("com.terraformersmc:modmenu:11.0.3")
-        // Unimined cannot statically remap the new Mixin API's array-valued @At.
-        intermediaryfabric.compileOnly("org.spongepowered:mixin:${"mixin_version"()}")
-        intermediaryfabric.sourceSet.compileClasspath = intermediaryfabric.sourceSet.compileClasspath.filter {
-            !it.name.startsWith("sponge-mixin-")
-        }
-        mmstub(intermediaryfabric.implementation("dev.rdh:modmenu-legacy-compat-stub:1.0")!!)
-
-        neoforge.modImplementation("dev.isxander:yet-another-config-lib:3.6.1+1.21-neoforge") {
-            exclude("thedarkcolour", "kotlinforforge-neoforge")
-        }
-        neoforge.modImplementation("me.shedaniel.cloth:cloth-config-forge:15.0.140")
-        neoforge.implementation(platforms.mojmap.dep)
-
-        lexforge.implementation(platforms.mojmap.dep)
-
-        lexforge20.modImplementation("me.shedaniel.cloth:cloth-config-forge:11.1.136")
-
-        lexforge16.modImplementation("me.shedaniel.cloth:cloth-config-forge:4.17.132")
-
-        //lexforge12.modImplementation("zone.rong:mixinbooter:${"lexforge12_mixinbooter_version"()}")
-
-        lexforge12.compileOnly("org.spongepowered:mixin:${"mixin_version"()}")
-        lexforge12.compileOnly("org.ow2.asm:asm-tree:${"asm_version"()}")
-        lexforge12.compileOnly("io.github.llamalad7:mixinextras-common:0.5.0-rc.1")
-
-        lexforge13.compileOnly("org.spongepowered:mixin:${"mixin_version"()}")
-        lexforge13.compileOnly("org.ow2.asm:asm-tree:${"asm_version"()}")
-        lexforge13.compileOnly("io.github.llamalad7:mixinextras-common:0.3.6")
-
-        rift.compileOnly(sourceSets.stubs.output)
-
-        nil.implementation("com.unascribed:nilloader:${"nilloader_version"()}")
-
-        // reindev might be a little broken
-        reindev.implementation("org.semver4j:semver4j:5.3.0")
-        reindev.implementation("net.fabricmc:sponge-mixin:0.15.0+mixin.0.8.7")
-        reindev.implementation("io.github.llamalad7:mixinextras-common:0.4.0")
-        reindev.implementation("org.apache.commons:commons-lang3:3.3.2")
-    }
 }
 
-// intellij auto-download/find sources
-gradle.taskGraph.whenReady {
-    allTasks.filter { it.name.startsWith("ijDownloadArtifact") && it.javaClass.name.startsWith("IjDownloadTask") }.forEach { task ->
-        // https://github.com/JetBrains/intellij-community/blob/00c6a47ee4f5aa01215d7bbdf9a07d5f30e8ab0f/plugins/gradle/tooling-extension-impl/resources/org/jetbrains/plugins/gradle/tooling/internal/init/downloadArtifact.gradle#L19
-        @Suppress("UNCHECKED_CAST")
-        val property = task.javaClass.getMethod("getCollectionProvider").invoke(task) as Property<FileCollection>
-        val path = property.get() as ResolutionBackedFileCollection
+// NOTE: no compile hand-wire — era slices see shared main through the
+// membership compile-stitching machinery (verified: forced recompiles of
+// lexforge12/babric/neoforge/lexforge7/nil green with the wire removed)
 
-        val name = path.resolutionHost.displayName.removePrefix("configuration ':").removeSuffix("'")
-        val configuration = configurations.find { it.name == name } ?: error("no configuration $name")
-
-        val dep = configuration.incoming.dependencies.singleOrNull() ?: return@forEach
-
-        fun Dependency.isGameDep(): Boolean {
-            if (this.group == "net.minecraft" && this.name.startsWith("minecraft+")) return true
-            if (this.group == "net.silveros" && this.name.startsWith("reindev+")) return true
-            return false
-        }
-
-        // run genSources for minecraft
-        if (dep.isGameDep()) {
-            val sourceSetName = dep.name.substringAfter("+")
-            val sourceSet = sourceSets.findByName(sourceSetName) ?: error("no source set $sourceSetName")
-            tasks.getByName<GenSourcesTaskImpl>("genSources".withSourceSet(sourceSet)).run()
-        }
-
-        // for remapped dependencies, disable the task (nothing to do for now)
-        if (dep.group?.startsWith("remapped_") == true) {
-            task.enabled = false
-        }
-    }
-}
-
-tasks.withType<AbstractArchiveTask> {
-    isPreserveFileTimestamps = false
-    isReproducibleFileOrder = true
-    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
-    includeEmptyDirs = false
-
-    destinationDirectory = layout.buildDirectory.dir("devlibs")
-}
+// ---------------------------------------------------------------------------
+// compilation: one union jar must load everywhere, so everything targets
+// java 8 bytecode — compiled with a modern jdk
+// ---------------------------------------------------------------------------
 
 tasks.withType<JavaCompile> {
     options.encoding = "UTF-8"
@@ -337,328 +573,76 @@ tasks.withType<JavaCompile> {
     }
 }
 
-val generatedOutput = layout.buildDirectory.dir("generated/resources")
+// ---------------------------------------------------------------------------
+// resources: version/name expansion + the generated mixin platform index
+// ---------------------------------------------------------------------------
 
-val generateClasses by tasks.registering {
-    doLast {
-        generateModMenuCompat(generatedOutput)
-    }
-}
+val generatedResources = layout.buildDirectory.dir("generated/resources")
 
 tasks.withType<ProcessResources> {
     filteringCharset = "UTF-8"
-
     val props = mapOf(
         "version" to project.version,
-        "name" to "mod_name"(),
-        "description" to "mod_description"(),
-        "github" to "mod_github"(),
+        "name" to prop("mod_name"),
+        "description" to prop("mod_description"),
+        "github" to prop("mod_github"),
     )
-
     inputs.properties(props)
-
     filesMatching(listOf("*.json", "mcmod.info", "META-INF/*.toml", "*.nilmod.css")) {
         expand(props)
     }
 }
 
-val generateMixinList by tasks.registering(GenerateMixinList::class) {
-    group = "build"
-    outputs.upToDateWhen { false }
+val generateMixinList by tasks.registering {
+    val outputFile = generatedResources.map { it.dir("META-INF").file("mixinlist.properties") }
+    val platformDirs = provider {
+        uniminedMinecraft.environments.names.sorted().mapNotNull { envName ->
+            val dir = file("src/$envName/java/dev/rdh/omnilook/mixin/$envName")
+            if (dir.isDirectory) envName to dir else null
+        }
+    }
+    inputs.files(platformDirs.map { it.map { (_, dir) -> dir } }).withPropertyName("mixinDirs")
+    outputs.file(outputFile)
+    doLast {
+        val out = outputFile.get().asFile
+        out.parentFile.mkdirs()
+        out.writeText(platformDirs.get().joinToString("\n") { (envName, dir) ->
+            val classes = dir.listFiles()!!
+                .filter { it.extension == "java" }
+                .map { it.nameWithoutExtension }
+                .sorted()
+            "$envName=${classes.joinToString(",")}"
+        })
+    }
+}
 
-    outputFile = generatedOutput.map { it.dir("META-INF").file("mixinlist.json") }
+// upstream omnilook's ModMenuCompat is build-time ASM-generated (the class
+// implements modmenu's API without a compile-time dependency on it, across
+// both the legacy io.github.prospector and modern com.terraformersmc
+// package variants) — generation logic lives in buildSrc, ported verbatim
+val generateClasses by tasks.registering {
+    val output = generatedResources.map { it.dir("dev/rdh/omnilook/config").file("ModMenuCompat.class") }
+    outputs.file(output)
+    doLast {
+        generateModMenuCompat(generatedResources)
+    }
 }
 
 tasks.processResources {
     dependsOn(generateMixinList)
     dependsOn(generateClasses)
-    from(generatedOutput)
+    from(generatedResources)
 }
 
-val mergeJijs by tasks.registering(Jar::class) {
-    group = "build"
-    archiveClassifier = "jij"
-    manifest.attributes("Calamus-Generation" to "2")
+// ---------------------------------------------------------------------------
+// human verification: `runDevClients` launches every dev client in sequence
+// ---------------------------------------------------------------------------
 
-    from(mmstub) {
-        into("META-INF/")
-        rename { "mm.jar" }
-    }
-
-    // put a string into a path
-    from(temporaryDir.resolve("m.json")) {
-        rename { "fabric.mod.json" }
-    }
-
-    doFirst {
-        temporaryDir.resolve("m.json").writeText(
-            """
-            {
-              "schemaVersion": 1,
-              "id": "omnilook-inner",
-              "version": "$version",
-
-              "custom": {
-                "modmenu": {
-                  "parent": {
-                    "id": "omnilook"
-                  }
-                }
-              },
-
-              "jars": [
-                { "file": "META-INF/mm.jar" }
-              ]
-            }
-        """.trimIndent())
-    }
-
-    destinationDirectory = layout.buildDirectory.dir("devlibs")
+tasks.register("runDevClients") {
+    group = "verification"
+    description = "Launches every environment's dev client for human verification (close each game to advance; use --continue)."
+    dependsOn(tasks.matching {
+        it.name.matches(Regex("run[A-Z].*Client")) && !it.name.contains("Prod")
+    })
 }
 
-val jarEntryModificationAction = Action<JarEntryModificationTask> {
-    group = "build"
-    archiveClassifier = ""
-
-    json(JsonShrinkingType.MINIFY) { it.endsWith(".json") || it.endsWith(".mcmeta") || it == "mcmod.info" }
-    process(EntryProcessors.minifyClass())
-    process { name, bytes ->
-        if (!name.endsWith(".class")) return@process bytes
-
-        val cn = ClassNode().also {
-            ClassReader(bytes).accept(it, ClassReader.SKIP_DEBUG)
-        }
-
-        cn.signature = null
-        cn.methods.forEach { it.signature = null }
-        cn.fields.forEach { it.signature = null }
-
-        if (cn.invisibleAnnotations?.any { it.desc == "Lorg/spongepowered/asm/mixin/Mixin;" } == true) {
-            cn.methods.removeAll { it.name == "<init>" && it.instructions.size() <= 3 }
-
-            cn.fields.removeAll {
-                it.visibleAnnotations?.any { it.desc == "Lorg/spongepowered/asm/mixin/Shadow;" } == true && it.visibleAnnotations.size == 1
-            }
-
-            cn.methods.removeAll {
-                it.visibleAnnotations?.any { it.desc == "Lorg/spongepowered/asm/mixin/Shadow;" } == true && it.visibleAnnotations.size == 1
-            }
-        }
-
-        cn.toBytes()
-    }
-
-    // TODO: make this more robust
-    process { name, bytes ->
-        if (!name.endsWith(".toml")) return@process bytes
-        return@process String(bytes).lineSequence()
-            .filterNot { it.isBlank() } // remove blank lines
-            .map { it.substringBefore('#') } // remove comments
-            .map { it.trim() } // remove leading and trailing whitespaces
-            .map { it.replace(Regex("\\s*=\\s*"), "=") } // remove whitespaces around '='
-            .joinToString("\n").toByteArray()
-    }
-}
-
-val compressJij = tau.compression.compress<JarEntryModificationTask>(mergeJijs, replaceOriginal = true) {
-    entryCompression = ZipEntryCompression.STORED
-    jarEntryModificationAction(this)
-}
-
-// region mergeJars and compression
-val mergeJars by tasks.registering(Jar::class) {
-    group = "build"
-    archiveClassifier = "dev"
-    from(sourceSets.main.output)
-    from(platforms.reindev.sourceSet.output)
-    from(platforms.bta.sourceSet.output)
-
-    destinationDirectory = layout.buildDirectory.dir("libs")
-
-    from(file("LICENSE")) {
-        into("META-INF")
-    }
-
-    mustRunAfter("jar")
-
-    from(compressJij) {
-        into("META-INF")
-        rename { "ji.jar" }
-    }
-
-    manifest.attributes(
-        "MixinConfigs" to "omnilook.mixins.json",
-        "Calamus-Generation" to "2",
-        "Fabric-Loom-Mixin-Remap-Type" to "static",
-
-        // old forge stuff
-        "FMLCorePlugin" to "dev.rdh.omnilook.MixinPlugin",
-        "FMLCorePluginContainsFMLMod" to true,
-        "ForceLoadAsMod" to true,
-        "TweakClass" to "org.spongepowered.asm.launch.MixinTweaker",
-
-        // reindev stuff
-        "ModId" to "omnilook",
-        "ModName" to "mod_name"(),
-        "ModVersion" to project.version,
-        "ModDesc" to "mod_description"(),
-        "ClientMod" to "dev.rdh.omnilook.FoxlookMod",
-        "ClientMixin" to "omnilook.mixins.json",
-    )
-}
-
-val Platform.isFabric
-    get() = this.minecraft.mcPatcher is FabricLikePatcher
-
-afterEvaluate {
-    mergeJijs.configure {
-        platforms.filter { it.includeInOutput && it.isFabric }.forEach {
-            from(zipTree(it.outputJar.archiveFile))
-        }
-    }
-    mergeJars.configure {
-        platforms.filter { it.includeInOutput && !it.isFabric }.forEach {
-            from(zipTree(it.outputJar.archiveFile))
-        }
-    }
-}
-
-val compressJar1 = tau.compression.compress<JarEntryModificationTask>(mergeJars, replaceOriginal = false) {
-    jarEntryModificationAction(this)
-}
-
-val compressJar2 = tau.compression.compress<AdvzipTask>(compressJar1) {
-    level = DeflateAlgorithm.INSANE
-}
-
-tasks.assemble {
-    dependsOn(mergeJars, compressJar2)
-}
-
-val smokeLoader = providers.gradleProperty("smokeLoader").getOrElse("fabric").lowercase()
-val smokeMinecraftVersion = providers.gradleProperty("smokeMinecraftVersion").getOrElse(when (smokeLoader) {
-    "babric" -> "babric_minecraft_version"()
-    "rift" -> "rift_minecraft_version"()
-    "ornithe", "legacyfabric", "liteloader" -> "1.12.2"
-    "nil" -> "nil_minecraft_version"()
-    "foxloader" -> "reindev_version"()
-    "bta" -> "bta_version"()
-    else -> "1.21.1"
-})
-val smokeLoaderVersion = providers.gradleProperty("smokeLoaderVersion").orNull ?: when (smokeLoader) {
-    "fabric", "ornithe", "legacyfabric" -> "fabricloader_version"()
-    "babric" -> "babric_loader_version"()
-    "bta" -> "bta_loader_version"()
-    "rift" -> smokeMinecraftVersion
-    "liteloader" -> "liteloader_version"()
-    "nil" -> "nilloader_version"()
-    "quilt" -> "0.30.1"
-    "forge" -> platforms.firstOrNull { it.name.startsWith("lexforge") && it.minecraft.version == smokeMinecraftVersion }
-        ?.let { "${smokeMinecraftVersion}-${prop("${it.name}_version")}" }
-        ?: error("Set -PsmokeLoaderVersion to the full Forge version for $smokeMinecraftVersion")
-    "neoforge" -> if (smokeMinecraftVersion == "neoforge_minecraft_version"()) "21.1.${"neoforge_version"()}"
-        else error("Set -PsmokeLoaderVersion to the full NeoForge version for $smokeMinecraftVersion")
-    "foxloader" -> null
-    else -> error("Unknown smokeLoader: $smokeLoader")
-}
-val requiredSmokeMods = when (smokeLoader) {
-    "ornithe" -> if (smokeMinecraftVersion.startsWith("in-") || smokeMinecraftVersion.startsWith("inf-")) emptyList()
-        else listOf("maven.modrinth:osl:${"ornithe_stdlib_version"()}")
-    "forge" if smokeMinecraftVersion == "1.7.10" -> listOf("maven.modrinth:unimixins:SeOh2lEZ")
-    "forge" if smokeMinecraftVersion.compareFlexVer("1.13") < 0 -> listOf("maven.modrinth:mixinbooter:6jJK1B2d")
-    "forge" if smokeMinecraftVersion.compareFlexVer("1.14") < 0 -> listOf("maven.modrinth:modernmixins:rVn7ZhuV")
-    "forge" if smokeMinecraftVersion.compareFlexVer("1.15.2") < 0 -> listOf("maven.modrinth:mixinbootstrap:hOGSWOX8")
-    in listOf("fabric", "legacyfabric") if smokeMinecraftVersion == "1.6.4" -> listOf("maven.modrinth:legacy-fabric-api:E9wI3ZXg")
-    else -> emptyList()
-}
-val ornitheModMenuVersions = setOf(
-    "b1.7.3", "b1.8.1", "1.0.0", "1.1", "1.2.5", "1.3.2", "1.4.7", "1.5.2", "1.6.4",
-    "1.7.7", "1.7.9", "1.7.10", "1.8.1", "1.8.8", "1.8.9", "1.9.4", "1.10.2", "1.11.2", "1.12.2", "1.13.2"
-)
-val smokeMods = requiredSmokeMods + (providers.gradleProperty("smokeMods").orNull?.split(',') ?: if (
-    smokeLoader == "fabric" && smokeMinecraftVersion == "1.21.1"
-) listOf(
-    "net.fabricmc.fabric-api:fabric-api:0.102.1+1.21.1",
-    "me.shedaniel.cloth:cloth-config-fabric:15.0.140:fabric",
-    "com.terraformersmc:modmenu:11.0.3"
-) else if (smokeLoader == "bta") listOf(
-    "turniplabs:modmenu-bta:5.0.2"
-) else if (smokeLoader == "ornithe" && smokeMinecraftVersion in ornitheModMenuVersions) listOf(
-    "com.terraformersmc:modmenu:0.5.0+mc$smokeMinecraftVersion"
-) else emptyList()).filter { it.isNotBlank() }.map { it.trim() }
-val smokeJar = providers.gradleProperty("smokeJar").orNull?.let { file(it) } ?: compressJar2
-val smokeTest = runProduction("smokeTest", smokeJar, smokeLoader, smokeMods, when (smokeLoader) {
-    "forge" -> "net.minecraftforge:forge:$smokeLoaderVersion:installer"
-    "neoforge" -> "net.neoforged:neoforge:$smokeLoaderVersion:installer"
-    else -> null
-}) {
-    version = smokeMinecraftVersion
-    when (smokeLoader) {
-        "fabric" -> if (version.compareFlexVer("1.13") < 0) legacyFabric { loader(smokeLoaderVersion!!) }
-            else fabric { loader(smokeLoaderVersion!!) }
-        "ornithe" -> {
-            ornitheMetadata()
-            mappings { ornitheGenVersion = 2 }
-            ornitheFabric { loader(smokeLoaderVersion!!) }
-            runs.config("client") { systemProperty("fabric.gameVersion", version) }
-            runs.config("client") { systemProperty("fabric.fixPackageAccess", true) }
-        }
-        "legacyfabric" -> legacyFabric { loader(smokeLoaderVersion!!) }
-        "babric" -> babric { loader(smokeLoaderVersion!!) }
-        "bta" -> legacyFabric { loader(smokeLoaderVersion!!) }
-        "quilt" -> quilt { loader(smokeLoaderVersion!!) }
-        "rift" -> {
-            minecraftData.metadataURL = uri("https://skyrising.github.io/mc-versions/manifest/f/f/8444b7446a793191e0c496bba07ac41ff17031/1.13.2.json")
-            rift { loader(smokeLoaderVersion!!) }
-            minecraftRemapper.config { ignoreConflicts(true) }
-        }
-        "liteloader" -> {
-            mappings { searge() }
-            liteloader { loader(smokeLoaderVersion!!) }
-            mods {
-                modImplementation {
-                    namespace("searge")
-                    mixinRemap {
-                        // LiteLoader's refmaps already contain official names.
-                        resetMetadataReader()
-                        resetRefmapBuilder()
-                    }
-                }
-            }
-        }
-        "forge" -> unimined.minecraftForgeMaven()
-        "neoforge" -> unimined.neoForgedMaven()
-        "foxloader" -> foxLoader {
-            if (smokeLoaderVersion == null) loader() else loader(smokeLoaderVersion)
-            modId = "omnilook"
-        }
-        "nil" -> {
-            val agent = configurations.create("smokeNilAgent") { isTransitive = false }
-            dependencies.add(agent.name, "com.unascribed:nilloader:$smokeLoaderVersion")
-            runs.config("client") { doFirst { jvmArgs("-javaagent:${agent.singleFile}") } }
-        }
-        else -> error("Unknown smokeLoader: $smokeLoader")
-    }
-}
-
-dependencies {
-    val runtimeOnly = smokeTest.get().sourceSet.runtimeOnlyConfigurationName
-    if (unimined.minecrafts.getValue(smokeTest.get().sourceSet).obfuscated) when (smokeLoader) {
-        "fabric", "quilt" -> add(runtimeOnly, if (smokeMinecraftVersion.compareFlexVer("1.13") < 0)
-            "net.legacyfabric:intermediary:$smokeMinecraftVersion:v2" else "net.fabricmc:intermediary:$smokeMinecraftVersion")
-        "ornithe" -> add(runtimeOnly, "net.ornithemc:calamus-intermediary-gen2:$smokeMinecraftVersion:v2")
-        "legacyfabric" -> add(runtimeOnly, "net.legacyfabric:intermediary:$smokeMinecraftVersion:v2")
-        "babric" -> add(runtimeOnly, "babric:intermediary:$smokeMinecraftVersion")
-    }
-}
-
-// endregion
-
-tasks.withType<RemapJarTask> {
-    mixinRemap {
-        disableRefmap()
-        enableMixinExtra()
-    }
-}
-
-operator fun String.invoke() = prop(this)

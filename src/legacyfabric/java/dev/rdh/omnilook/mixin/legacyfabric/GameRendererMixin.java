@@ -28,6 +28,7 @@ public class GameRendererMixin {
 	@Dynamic
 	@ModifyExpressionValue(method = "transformCamera", at = {
 			@At(value = "FIELD", target = "Lnet/minecraft/entity/Entity;yaw:F"),
+			@At(value = "FIELD", target = "Lnet/minecraft/entity/Entity;lastYaw:F"),
 			@At(value = "FIELD", target = "Lnet/minecraft/entity/Entity;prevYaw:F"),
 			@At(value = "FIELD", target = "Lnet/minecraft/class_1699;field_3258:F"),
 			@At(value = "FIELD", target = "Lnet/minecraft/class_1699;field_3194:F")
@@ -43,6 +44,7 @@ public class GameRendererMixin {
 	@Dynamic
 	@ModifyExpressionValue(method = "transformCamera", at = {
 			@At(value = "FIELD", target = "Lnet/minecraft/entity/Entity;pitch:F"),
+			@At(value = "FIELD", target = "Lnet/minecraft/entity/Entity;lastPitch:F"),
 			@At(value = "FIELD", target = "Lnet/minecraft/entity/Entity;prevPitch:F"),
 			@At(value = "FIELD", target = "Lnet/minecraft/class_1699;field_3193:F"),
 			@At(value = "FIELD", target = "Lnet/minecraft/class_1699;field_3195:F")
