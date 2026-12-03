@@ -31,4 +31,16 @@ public abstract class MouseHandlerMixin {
 			instance.turn(yRot, xRot);
 		}
 	}
+
+	@Group(name = "turn")
+	@Dynamic("multiversion")
+	// 1.13.2 dev-runtime (feather) name of the same call site —
+	// annotation strings aren't remapped, so the dev jar needs the
+	// literal feather target; it never matches on prod jars
+	@Redirect(method = "turnPlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/entity/living/player/LocalClientPlayerEntity;updateLocalPlayerCamera(DD)V"))
+	private void update113feather(@Coerce Entity instance, double yRot, double xRot) {
+		if (Omnilook.getInstance().updateCamera((float) xRot, (float) yRot)) {
+			instance.turn(yRot, xRot);
+		}
+	}
 }

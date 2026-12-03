@@ -13,7 +13,7 @@ import dev.rdh.omnilook.Omnilook;
  */
 @Patch.Class("net.minecraft.client.render.Camera")
 public class CameraHooks extends MiniTransformer {
-	@Patch.Method("setup(Lnet/minecraft/entity/living/player/PlayerEntity;Z)V")
+	@Patch.Method("setup(Lnet/minecraft/entity/mob/player/PlayerEntity;Z)V")
 	public void patchSetup(PatchContext ctx) {
 		PatchContext.SearchResult s = ctx.search(FSTORE(5));
 		if (!s.isSuccessful()) {
