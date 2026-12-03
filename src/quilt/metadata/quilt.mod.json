@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "quilt_loader": {
+    "group": "dev.rdh",
+    "id": "omnilook",
+    "version": "${version}",
+    "metadata": {
+      "name": "${name}",
+      "description": "${description}",
+      "contributors": {
+        "rdh": "Owner"
+      },
+      "contact": {
+        "homepage": "${github}",
+        "sources": "${github}",
+        "issues": "${github}/issues"
+      },
+      "license": "Unlicense",
+      "icon": "omnilook.png"
+    },
+    "intermediate_mappings": "net.fabricmc:intermediary",
+    "entrypoints": {
+      "client": [
+        "dev.rdh.omnilook.Entrypoint::fabric"
+      ],
+      "modmenu": [
+        "dev.rdh.omnilook.config.ModMenuCompat"
+      ]
+    },
+    "depends": [
+      {
+        "id": "minecraft",
+        "versions": ">=0.31.20100218-16"
+      },
+      {
+        "id": "quilt_loader",
+        "versions": ">=0.30.0"
+      }
+    ]
+  },
+  "mixin": [
+    "omnilook.mixins.json"
+  ],
+  "minecraft": {
+    "environment": "client"
+  }
+}

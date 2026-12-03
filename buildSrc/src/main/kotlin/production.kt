@@ -1,29 +1,33 @@
-import com.google.gson.JsonParser
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.gradle.api.Action
 import org.gradle.api.JavaVersion
 import org.gradle.api.Project
 import org.gradle.api.artifacts.ModuleDependency
-import org.gradle.api.tasks.TaskProvider
-import org.gradle.kotlin.dsl.named
-import xyz.wagyourtail.unimined.api.minecraft.MinecraftConfig
-import xyz.wagyourtail.unimined.api.minecraft.patch.fabric.FabricLikePatcher
-import xyz.wagyourtail.unimined.api.runs.RunConfig
-import xyz.wagyourtail.unimined.api.unimined
-import xyz.wagyourtail.unimined.internal.minecraft.resolver.MinecraftDownloader
-import xyz.wagyourtail.unimined.internal.minecraft.resolver.applyGameArgs
-import xyz.wagyourtail.unimined.internal.minecraft.resolver.parseAllLibraries
-import xyz.wagyourtail.unimined.internal.minecraft.resolver.parseArguments
-import xyz.wagyourtail.unimined.util.MavenCoords
-import xyz.wagyourtail.unimined.util.compareFlexVer
-import xyz.wagyourtail.unimined.util.OSUtils
-import xyz.wagyourtail.unimined.util.cachingDownload
-import xyz.wagyourtail.unimined.util.execOps
-import xyz.wagyourtail.unimined.util.sourceSets
-import xyz.wagyourtail.unimined.util.withSourceSet
+import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.SourceSet
+import org.gradle.process.JavaExecSpec
+import xyz.wagyourtail.commonskt.utils.capitalized
+import xyz.wagyourtail.unimined.api.spec.Side
+import xyz.wagyourtail.unimined.api.util.MavenCoords
+import xyz.wagyourtail.unimined.api.util.UniminedCache
+import xyz.wagyourtail.unimined.mclauncher.OperatingSystem
+import xyz.wagyourtail.unimined.mclauncher.VersionData
+import xyz.wagyourtail.unimined.minecraft.MinecraftEnvironment
+import xyz.wagyourtail.unimined.runs.RunConfig
 import java.net.URI
 import java.io.File
-import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.jar.Manifest
 import java.util.zip.ZipFile
+
+class ProductionRun(
+    val sourceSet: SourceSet,
+    val run: Provider<RunConfig>
+)
 
 fun Project.runProduction(
     name: String,
@@ -31,8 +35,8 @@ fun Project.runProduction(
     loader: String = "fabric",
     mods: List<String> = emptyList(),
     installer: String? = null,
-    configure: MinecraftConfig.() -> Unit
-): TaskProvider<RunConfig> {
+    configure: MinecraftEnvironment.() -> Unit
+): ProductionRun {
     val sourceSet = sourceSets.create(name)
     sourceSet.java.setSrcDirs(emptyList<String>())
     sourceSet.resources.setSrcDirs(emptyList<String>())
@@ -44,50 +48,60 @@ fun Project.runProduction(
     mods.forEach { dependencies.add(modFiles.name, it) }
     val productionMods = files(modJar, modFiles)
 
-    val action: MinecraftConfig.() -> Unit = action@{
+    val action: MinecraftEnvironment.() -> Unit = action@{
         configure()
-        val btaVanilla = if (loader == "bta") btaRuntime(production = true) else null
-        side("client")
-        defaultRemapJar = false
-        defaultRemapSourcesJar = false
-        (mcPatcher as? FabricLikePatcher)?.devMappings = null
-        mappings { devNamespace("official") }
-        unimined.legacyFabricMaven()
+        val btaVanilla = if (loader == "bta") this@runProduction.btaRuntime(this, production = true) else null
+        side.set(Side.CLIENT)
+        defaultRemapJar.set(false)
+        devNamespace.set("official")
         replaceLibraryVersion("org.lwjgl.lwjgl", version = "2.9.4+legacyfabric.18")
         if (loader == "foxloader") replaceLibraryVersion("org.lwjgl", version = "2.9.4+legacyfabric.18")
 
         val lwjgl2 = loader in listOf("babric", "foxloader") ||
-            (loader == "ornithe" && (version.startsWith("in-") || version.startsWith("inf-"))) ||
-            version.compareFlexVer("1.13") < 0
-        val metadata = (minecraftData as MinecraftDownloader).metadata
-        val requiredJava = if (loader == "bta") JavaVersion.VERSION_17 else metadata.javaVersion
+            (loader == "ornithe" && (version.get().startsWith("in-") || version.get().startsWith("inf-"))) ||
+            version.get().compareFlexVer("1.13") < 0
+        // Snapshot before overriding javaVersion below: requiredJavaVersion
+        // intentionally includes javaVersion, so deriving the override lazily
+        // from requiredJavaVersion would be circular.
+        val requiredJavaVersionInt = requiredJavaVersion.get()
+        val requiredJava = if (loader == "bta") JavaVersion.VERSION_17 else JavaVersion.toVersion(requiredJavaVersionInt)
         val upgradeLwjgl3 = !lwjgl2 && requiredJava > JavaVersion.VERSION_1_8 &&
-            OSUtils.oSId == "osx" && System.getProperty("os.arch") in listOf("aarch64", "arm64") &&
-            metadata.libraries.any { it.name.startsWith("org.lwjgl:") && it.name.split(':')[2].compareFlexVer("3.3.0") < 0 }
+            OperatingSystem.current() == OperatingSystem.OSX && System.getProperty("os.arch") in listOf("aarch64", "arm64") &&
+            (mojangVersionData(version.get())?.libraries?.any {
+                it.name.startsWith("org.lwjgl:") && it.name.split(':')[2].compareFlexVer("3.3.0") < 0
+            } == true)
         if (upgradeLwjgl3) {
-            minecraftLibraries.withDependencies {
-                val lwjgl = filter { it.group == "org.lwjgl" }
-                removeAll(lwjgl.toSet())
-                lwjgl.filter { (it as ModuleDependency).artifacts.none { artifact -> artifact.classifier?.startsWith("natives-") == true } }
-                    .forEach {
-                        add(project.dependencies.create("org.lwjgl:${it.name}:3.3.3"))
-                        add(project.dependencies.create("org.lwjgl:${it.name}:3.3.3:natives-macos-arm64"))
-                    }
+            this@runProduction.configurations.named(minecraftLibrariesConfigurationName) {
+                withDependencies {
+                    val lwjgl = filter { it.group == "org.lwjgl" }
+                    removeAll(lwjgl.toSet())
+                    lwjgl.filter { (it as ModuleDependency).artifacts.none { artifact -> artifact.classifier?.startsWith("natives-") == true } }
+                        .forEach {
+                            add(this@runProduction.dependencies.create("org.lwjgl:${it.name}:3.3.3"))
+                            add(this@runProduction.dependencies.create("org.lwjgl:${it.name}:3.3.3:natives-macos-arm64"))
+                        }
+                }
             }
         }
 
-        runs.config("client") {
-            group = "runProd"
-            description = "Launch Minecraft $version with the production mod jar"
-            javaVersion = if (loader == "bta") JavaVersion.VERSION_17 else listOf(JavaVersion.VERSION_1_8, JavaVersion.VERSION_21, JavaVersion.VERSION_25)
-                .first { it >= requiredJava }
-            workingDir = project.file("run/production/$loader/$version")
-            classpath = (sourceSet.runtimeClasspath - sourceSet.output - minecraft) +
-                project.files(minecraftData.minecraftClientFile)
-            if (btaVanilla != null) classpath += project.files(btaVanilla)
-            dependsOn(productionMods)
-            if (!lwjgl2) systemProperty("java.awt.headless", true)
-            jvmArgs = jvmArgs.filterNot {
+        javaVersion.set(
+            if (loader == "bta") 17
+            // cleanroom's universal/userdev classes are java-25 bytecode
+            // (major 69) regardless of the 1.12.2 version-json floor
+            else if (loader == "cleanroom") 25
+            else listOf(8, 21, 25).first { it >= requiredJavaVersionInt }
+        )
+
+        uniminedRuns.runs.named(runName(environmentId, "prodClient"), Action<RunConfig> {
+            additionalRuntimeClasspath.from(productionMods)
+            if (btaVanilla != null) additionalRuntimeClasspath.from(btaVanilla)
+            workingDirectory.set(this@runProduction.layout.buildDirectory.dir("run/production/$loader/${version.get()}").map { it.asFile.absolutePath })
+            if (!lwjgl2) systemProperties.put("java.awt.headless", "true")
+            // Snapshot before replacing: `set(jvmArgs.map { ... })` makes the
+            // property depend on itself and overflows task-dependency visiting.
+            // These are already-materialized launcher flags, not resolving providers.
+            val inheritedJvmArgs = jvmArgs.get()
+            jvmArgs.set(inheritedJvmArgs.filterNot {
                 it.startsWith("-Dfabric.development=") ||
                     it.startsWith("-Dfabric.remapClasspathFile=") ||
                     it.startsWith("-Dfabric.classPathGroups=") ||
@@ -98,64 +112,73 @@ fun Project.runProduction(
                     it.startsWith("-Dfoxloader.inject-mod=") ||
                     (lwjgl2 && it == "-XstartOnFirstThread") ||
                     (upgradeLwjgl3 && it.startsWith("-Djava.library.path="))
-            }
-            installer?.let { configureForgeProduction(this@action, it) }
-            doFirst {
-                check(classpath.files.all { it.isFile }) { "Production classpath contains missing files or directories" }
-                check(sourceSet.output.files.none { it in classpath.files }) { "Development output is on the production classpath" }
+            })
+            installer?.let { configureForgeProduction(this@runProduction, this@action, it) }
+            beforeRun {
                 check(productionMods.files.all { it.isFile }) { "Production mods contain missing files or directories" }
-                val modsDir = workingDir.resolve("mods")
+                val modsDir = File(workingDirectory.get()).resolve("mods")
                 modsDir.mkdirs()
                 val staged = productionMods.files.associateBy {
-                    if (it in project.files(modJar).files) "omnilook.${if (loader == "liteloader") "litemod" else "jar"}"
+                    if (it in this@runProduction.files(modJar).files) "omnilook.${if (loader == "liteloader") "litemod" else "jar"}"
                     else if (loader == "forge") "!${it.name}" else it.name
                 }
                 check(staged.size == productionMods.files.size) { "Production mods have duplicate filenames" }
-                val manifest = workingDir.resolve(".omnilook-mods")
-                if (manifest.exists()) manifest.readLines().filter { it !in staged && java.io.File(it).name == it }
+                val manifest = modsDir.parentFile.resolve(".omnilook-mods")
+                if (manifest.exists()) manifest.readLines().filter { it !in staged && File(it).name == it }
                     .forEach { modsDir.resolve(it).delete() }
                 staged.forEach { (filename, jar) ->
                     val target = modsDir.resolve(filename)
                     if (jar.canonicalFile != target.canonicalFile) jar.copyTo(target, overwrite = true)
                 }
                 manifest.writeText(staged.keys.joinToString("\n"))
-                logger.lifecycle("Production $loader $version: ${staged.keys.joinToString()}")
+                logger.lifecycle("Production $loader ${version.get()}: ${staged.keys.joinToString()}")
             }
-        }
+        })
     }
-    if (loader == "foxloader") unimined.reIndev(sourceSet, action = action)
-    else if (loader == "bta") unimined.bta(sourceSet, action = action)
-    else unimined.minecraft(sourceSet, action = action)
-    return tasks.named<RunConfig>("runClient".withSourceSet(sourceSet))
+    when (loader) {
+        "foxloader" -> uniminedMinecraft.sourceSet(name).also { it.reindev(Action { }); it.action() }
+        "bta" -> uniminedMinecraft.sourceSet(name).also { it.bta(Action { }); it.action() }
+        else -> uniminedMinecraft.sourceSet(name).also { it.action() }
+    }
+    tasks.matching { it.name == "run${runName(name, "prodClient").capitalized()}" }.configureEach {
+        group = "runProd"
+        description = "Launch Minecraft with the production mod jar"
+        dependsOn(productionMods)
+    }
+    return ProductionRun(sourceSet, uniminedRuns.runs.named(runName(name, "prodClient")))
 }
 
-fun RunConfig.configureForgeProduction(minecraft: MinecraftConfig, notation: String) {
-    val installer = project.configurations.create("${sourceSet.name}Installer") {
+private val os get() = OperatingSystem.current()
+
+fun RunConfig.configureForgeProduction(project: Project, minecraft: MinecraftEnvironment, notation: String) {
+    val installer = project.configurations.create("${minecraft.environmentId}Installer") {
         isTransitive = false
         isCanBeConsumed = false
     }
     project.dependencies.add(installer.name, notation)
-    doFirst {
+    beforeRun {
         val coordinates = MavenCoords(notation)
         val installation = project.file(".gradle/production/${coordinates.artifact}/${coordinates.version}")
         val (profile, universalPath) = ZipFile(installer.singleFile).use { zip ->
-            val json = zip.getInputStream(zip.getEntry("install_profile.json")).reader().use { JsonParser.parseReader(it).asJsonObject }
-            if (json.has("versionInfo")) json.getAsJsonObject("versionInfo") to json.getAsJsonObject("install").get("filePath").asString
-            else zip.getInputStream(zip.getEntry("version.json")).reader().use { JsonParser.parseReader(it).asJsonObject } to null
+            val json = parseJson(zip.getInputStream(zip.getEntry("install_profile.json")).reader().readText())
+            if ("versionInfo" in json) json.getValue("versionInfo").jsonObject to json.getValue("install").jsonObject.getValue("filePath").jsonPrimitive.content
+            else parseJson(zip.getInputStream(zip.getEntry("version.json")).reader().readText()) to null
         }
-        val id = profile.get("id").asString
-        check(profile.get("inheritsFrom").asString == minecraft.version) { "$id targets a different Minecraft version than ${minecraft.version}" }
+        val id = profile.getValue("id").jsonPrimitive.content
+        val mcVersion = minecraft.version.get()
+        check(profile.getValue("inheritsFrom").jsonPrimitive.content == mcVersion) { "$id targets a different Minecraft version than $mcVersion" }
+        val clientJar = project.configurations.getByName(minecraft.minecraftRawViewName).singleFile
         val versionJson = installation.resolve("versions/$id/$id.json")
         if (!installation.resolve(".installed").exists()) {
             installation.mkdirs()
             installation.resolve("launcher_profiles.json").writeText("{\"profiles\":{}}")
-            val vanilla = installation.resolve("versions/${minecraft.version}")
+            val vanilla = installation.resolve("versions/$mcVersion")
             vanilla.mkdirs()
-            minecraft.minecraftData.minecraftClientFile.copyTo(vanilla.resolve("${minecraft.version}.jar"), overwrite = true)
-            project.cachingDownload(minecraft.minecraftData.metadataURL).toFile()
-                .copyTo(vanilla.resolve("${minecraft.version}.json"), overwrite = true)
+            clientJar.copyTo(vanilla.resolve("$mcVersion.jar"), overwrite = true)
+            project.mojangVersionJsonFile(mcVersion)
+                .copyTo(vanilla.resolve("$mcVersion.json"), overwrite = true)
             if (universalPath != null) {
-                val libraries = parseAllLibraries(profile.getAsJsonArray("libraries")).filter { library -> library.rules.all { it.testRule() } }
+                val libraries = VersionData.parse(profile).libraries.filter { it.appliesTo(os, emptySet()) }
                 val external = libraries.filterNot { MavenCoords(it.name).group == coordinates.group && MavenCoords(it.name).artifact == coordinates.artifact }
                 val resolved = project.configurations.detachedConfiguration(*external.map { project.dependencies.create(it.name) }.toTypedArray())
                     .apply { isTransitive = false }.resolvedConfiguration.resolvedArtifacts
@@ -178,22 +201,20 @@ fun RunConfig.configureForgeProduction(minecraft: MinecraftConfig, notation: Str
                 val main = ZipFile(installer.singleFile).use { zip ->
                     zip.getInputStream(zip.getEntry("META-INF/MANIFEST.MF")).use { Manifest(it).mainAttributes.getValue("Main-Class") }
                 }
-                project.execOps.javaexec {
-                    executable = javaLauncher.get().executablePath.asFile.absolutePath
+                project.providers.javaexec(Action<JavaExecSpec> {
                     classpath = installer
                     mainClass.set(main)
                     jvmArgs("-Djava.awt.headless=true")
                     args("--installClient", installation.absolutePath)
-                    workingDir = installation
-                }.assertNormalExitValue()
+                    workingDir(installation)
+                }).result.get().assertNormalExitValue()
             }
             check(versionJson.isFile) { "Installer did not create $versionJson" }
         }
-        val installed = versionJson.reader().use { JsonParser.parseReader(it).asJsonObject }
-        val libraries = parseAllLibraries(installed.getAsJsonArray("libraries"))
-            .filter { library -> library.rules.all { it.testRule() } }
+        val installed = VersionData.parse(parseJson(versionJson.readText()))
+        val libraries = installed.libraries.filter { it.appliesTo(os, emptySet()) }
         val installedFiles = libraries.map { library ->
-            val path = library.downloads?.artifact?.path?.toString() ?: MavenCoords(library.name).let {
+            val path = MavenCoords(library.name).let {
                 "${it.group!!.replace('.', '/')}/${it.artifact}/${it.version}/${it.fileName}"
             }
             installation.resolve("libraries/$path")
@@ -201,43 +222,42 @@ fun RunConfig.configureForgeProduction(minecraft: MinecraftConfig, notation: Str
         check(installedFiles.all { it.isFile }) { "Installed production libraries are missing: ${installedFiles.filterNot { it.isFile }}" }
         installation.resolve(".installed").writeText(id)
         val replacedModules = libraries.map { MavenCoords(it.name).let { c -> Triple(c.group, c.artifact, c.classifier) } }
-        val replacedFiles = minecraft.minecraftLibraries.resolvedConfiguration.resolvedArtifacts.filter {
-            Triple(it.moduleVersion.id.group, it.name, it.classifier) in replacedModules
-        }.map { it.file }
-        classpath = project.files(installedFiles) + (classpath - project.files(replacedFiles))
-        mainClass.set(installed.get("mainClass").asString)
-        properties["library_directory"] = { installation.resolve("libraries").absolutePath }
-        properties["version_name"] = { id }
-        properties["classpath_separator"] = { java.io.File.pathSeparator }
-        if (installed.has("minecraftArguments")) {
-            args = applyGameArgs(installed.get("minecraftArguments").asString.split(' '),
-                (minecraft.minecraftData as MinecraftDownloader).metadata.assetIndex?.id ?: "", id, "release")
+        val replacedFiles = project.configurations.getByName(minecraft.minecraftLibrariesConfigurationName)
+            .resolvedConfiguration.resolvedArtifacts.filter {
+                Triple(it.moduleVersion.id.group, it.name, it.classifier) in replacedModules
+            }.map { it.file }
+        additionalRuntimeClasspath.setFrom(project.files(installedFiles) + (additionalRuntimeClasspath - project.files(replacedFiles)))
+        mainClass.set(installed.mainClass ?: error("no mainClass in installed version json"))
+        setProperty("library_directory") { installation.resolve("libraries").absolutePath }
+        setProperty("version_name") { id }
+        setProperty("classpath_separator") { File.pathSeparator }
+        if (installed.minecraftArguments != null) {
+            setProperty("assets_index_name") { installed.assetIndex?.id ?: "" }
+            setProperty("version_type") { "release" }
+            programArgs.addAll(installed.minecraftArguments!!.split(' '))
         } else {
-            val arguments = parseArguments(installed.getAsJsonObject("arguments"))
-            args(arguments.game.filter { arg -> arg.rules.all { it.testRule() } }.flatMap { it.value })
-            jvmArgs(arguments.jvm.filter { arg -> arg.rules.all { it.testRule() } }.flatMap { it.value }.map {
-                if (it.startsWith("-DignoreList=")) "$it,${minecraft.minecraftData.minecraftClientFile.name}" else it
+            val arguments = installed.arguments
+            programArgs.addAll(arguments?.game.orEmpty().filter { it.appliesTo(os, emptySet()) }.flatMap { it.value })
+            jvmArgs.addAll(arguments?.jvm.orEmpty().filter { it.appliesTo(os, emptySet()) }.flatMap { it.value }.map {
+                if (it.startsWith("-DignoreList=")) "$it,${clientJar.name}" else it
             })
         }
-        check(jvmArgs.none { it.contains("deobfuscatedEnvironment=true") || it.contains("launchTarget=forgeclientuserdev") })
+        check(jvmArgs.get().none { it.contains("deobfuscatedEnvironment=true") || it.contains("launchTarget=forgeclientuserdev") })
     }
 }
 
-fun MinecraftConfig.ornitheMetadata() {
-    minecraftData.metadataURL = URI("https", "ornithemc.net", "/mc-versions/gen2/version/manifest/$version.json", null)
-    val libraries = project.cachingDownload(
-        URI("https", "meta.ornithemc.net", "/v3/versions/gen2/libraries/$version", null),
-        cachePath = minecraftData.mcVersionFolder.resolve("ornithe-libraries.json")
-    )
-    Files.newBufferedReader(libraries).use { reader ->
-        JsonParser.parseReader(reader).asJsonArray.forEach {
-            project.dependencies.add(minecraftLibraries.name, it.asJsonObject["name"].asString)
-        }
-    }
+fun MinecraftEnvironment.ornitheMetadata() {
+    // gen2-only ids (in-*/inf-*) aren't in Mojang's manifest; the
+    // ornithe loader contributes `libraryOverlays` for the gen2 libs.
+    manifestUrls.add("https://ornithemc.net/mc-versions/gen2/version_manifest.json")
 }
 
-fun MinecraftConfig.btaRuntime(production: Boolean = false): File? {
-    val os = if (OSUtils.oSId == "osx") "macos" else OSUtils.oSId
+fun Project.btaRuntime(environment: MinecraftEnvironment, production: Boolean = false): File? {
+    val os = when (OperatingSystem.current()) {
+        OperatingSystem.OSX -> "macos"
+        OperatingSystem.WINDOWS -> "windows"
+        else -> "linux"
+    }
     val arch = System.getProperty("os.arch")
     val suffix = when {
         arch in listOf("aarch64", "arm64") -> "-arm64"
@@ -246,23 +266,74 @@ fun MinecraftConfig.btaRuntime(production: Boolean = false): File? {
         else -> ""
     }
     listOf("lwjgl", "lwjgl-glfw", "lwjgl-openal", "lwjgl-opengl", "lwjgl-stb").forEach {
-        project.dependencies.add(minecraftLibraries.name, "org.lwjgl:$it:3.3.3:natives-$os$suffix")
+        dependencies.add(environment.minecraftLibrariesConfigurationName, "org.lwjgl:$it:3.3.3:natives-$os$suffix")
     }
     if (!production) listOf(
         "com.paulscode:soundsystem:20120107",
         "com.paulscode:codecjorbis:20101023",
         "com.paulscode:codecwav:20101023"
-    ).forEach { project.dependencies.add(minecraftLibraries.name, it) }
+    ).forEach { dependencies.add(environment.minecraftLibrariesConfigurationName, it) }
     // BTA 8 bundles LWJGL 3, but its launcher manifest still lists LWJGL 2 libraries.
-    minecraftLibraries.withDependencies {
-        removeAll { it.group in setOf("org.lwjgl.lwjgl", "net.java.jinput", "net.java.jutils", "net.sf.jopt-simple") ||
-            (it.group == "net.minecraft" && it.name == "launchwrapper") ||
-            (it.group == "org.ow2.asm" && it.name == "asm-all") ||
-            (production && it.group in setOf("org.jetbrains", "io.github.llamalad7")) }
+    // `libraryFilter` (not a `withDependencies` removeAll on minecraftLibraries):
+    // the declared-libraries set feeds the bundled-library strip, so
+    // dropping these coords must propagate there too — otherwise the
+    // jar's bundled copies (org.lwjgl.input) strip out with nothing
+    // riding the classpath to replace them.
+    environment.libraryFilter { dep ->
+        dep.group !in setOf("org.lwjgl.lwjgl", "net.java.jinput", "net.java.jutils", "net.sf.jopt-simple") &&
+            !(dep.group == "net.minecraft" && dep.name == "launchwrapper") &&
+            !(dep.group == "org.ow2.asm" && dep.name == "asm-all") &&
+            !(production && dep.group in setOf("org.jetbrains", "io.github.llamalad7"))
     }
-    return if (production) project.cachingDownload(
-        URI("https://piston-data.mojang.com/v1/objects/43db9b498cb67058d2e12d394e6507722e71bb45/client.jar"),
+    return if (production) cachedDownload(
+        URI.create("https://piston-data.mojang.com/v1/objects/43db9b498cb67058d2e12d394e6507722e71bb45/client.jar"),
         sha1 = "43db9b498cb67058d2e12d394e6507722e71bb45",
         size = 1465375
-    ).toFile() else null
+    ) else null
 }
+
+/** Download [url] into unimined's global cache, verifying sha1/size when given. */
+fun Project.cachedDownload(url: URI, cachePath: File? = null, sha1: String? = null, size: Long? = null): File {
+    val target = cachePath ?: UniminedCache.global(this)
+        .resolve("omnilook/${url.path.substringAfterLast('/')}")
+        .toFile()
+    if (!target.isFile) {
+        target.parentFile.mkdirs()
+        url.toURL().openStream().use { input ->
+            target.outputStream().use { input.copyTo(it) }
+        }
+    }
+    if (sha1 != null) {
+        val digest = MessageDigest.getInstance("SHA-1")
+        target.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        check(actual == sha1) { "sha1 mismatch for $url: expected $sha1, got $actual" }
+    }
+    if (size != null) check(target.length() == size) { "size mismatch for $url" }
+    return target
+}
+
+private fun parseJson(text: String): JsonObject =
+    Json.parseToJsonElement(text).jsonObject
+
+/** The vanilla version json for [mcVersion], fetched from Mojang's
+ *  manifest chain (cached). */
+fun Project.mojangVersionJsonFile(mcVersion: String): File {
+    val manifest = cachedDownload(URI.create("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"))
+    val entry = parseJson(manifest.readText())
+        .getValue("versions").jsonArray.firstOrNull { it.jsonObject.getValue("id").jsonPrimitive.content == mcVersion }
+        ?: error("no mojang version json for $mcVersion")
+    return cachedDownload(URI.create(entry.jsonObject.getValue("url").jsonPrimitive.content))
+}
+
+/** Parsed [VersionData] for a Mojang-listed version, or null. */
+fun Project.mojangVersionData(mcVersion: String): VersionData? = runCatching {
+    VersionData.parse(parseJson(mojangVersionJsonFile(mcVersion).readText()))
+}.getOrNull()

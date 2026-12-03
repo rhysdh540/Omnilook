@@ -43,7 +43,10 @@ public final class Forgelook16 extends Omnilook {
 
 		MethodHandles.Lookup lookup = MethodHandles.lookup();
 		MethodHandle g, s;
-		if (MixinPlugin.classExists(ObfuscationReflectionHelper.remapName(Domain.CLASS, "net.minecraft.client.settings.PointOfView"))) {
+		// the csv naming service has no class channel — the srg/mcp name
+		// can't translate on a mojmap dev jar, so probe the mojmap name too
+		if (MixinPlugin.classExists(ObfuscationReflectionHelper.remapName(Domain.CLASS, "net.minecraft.client.settings.PointOfView"))
+				|| MixinPlugin.classExists("net.minecraft.client.CameraType")) {
 			String getCameraTypeName = ObfuscationReflectionHelper.remapName(Domain.METHOD, "func_243230_g");
 			String setCameraTypeName = ObfuscationReflectionHelper.remapName(Domain.METHOD, "func_243229_a");
 			g = MethodHandles.filterArguments(

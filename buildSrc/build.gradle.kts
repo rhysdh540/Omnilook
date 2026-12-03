@@ -13,6 +13,7 @@ val gradleProperties by lazy {
 }
 
 repositories {
+    mavenLocal()
     mavenCentral()
     gradlePluginPortal()
     maven("https://maven.fabricmc.net")
@@ -39,7 +40,7 @@ dependencies {
     implementation("org.jetbrains:annotations")
     implementation("net.fabricmc:tiny-remapper:0.8.7")
 
-    implementation("xyz.wagyourtail.unimined:unimined:${"unimined_version"()}")
+    implementation("xyz.wagyourtail.unimined:frontend:${"unimined_version"()}")
     implementation("org.taumc.gradle:compression:${"taugradle_version"()}")
 
     implementation("xyz.wagyourtail.unimined.mapping:unimined-mapping-library-jvm:1.2.2")
