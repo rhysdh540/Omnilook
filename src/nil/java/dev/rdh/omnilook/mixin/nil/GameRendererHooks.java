@@ -18,10 +18,10 @@ public class GameRendererHooks extends MiniTransformer {
 	@Patch.Method.AffectsControlFlow
 	public void patchRender(PatchContext ctx) {
 		while (true) {
-			String lcpe = "net/minecraft/client/entity/living/player/LocalClientPlayerEntity";
+			String lcpe = "net/minecraft/client/entity/mob/player/LocalClientPlayerEntity";
 			SearchResult s = ctx.search(INVOKEVIRTUAL(
 					remapType(lcpe),
-					remapMethod(lcpe.replace('/', '.'), "updateLocalPlayerCamera", "(FF)V"),
+					remapMethod(lcpe, "updateLocalPlayerCamera", "(FF)V"),
 					"(FF)V"
 			));
 			if (!s.isSuccessful()) break;
@@ -45,15 +45,15 @@ public class GameRendererHooks extends MiniTransformer {
 
 	@Patch.Method("transformCamera(F)V")
 	public void patchTransformCamera(PatchContext ctx) {
-		String le = "net/minecraft/entity/living/LivingEntity";
+		String le = "net/minecraft/entity/mob/MobEntity";
 		String rle = remapType(le);
-		String owner = le.replace('/', '.');
+		String owner = le;
 		for(String axis : new String[]{"yaw", "pitch"}) {
 			String capitalized = Character.toUpperCase(axis.charAt(0)) + axis.substring(1);
 
 			for(String field : new String[] {
 					remapField(owner, axis, "F"),
-					remapField(owner, "prev" + capitalized, "F")
+					remapField(owner, "last" + capitalized, "F")
 			}) {
 				SearchResult s;
 				while((s = ctx.search(GETFIELD(rle, field, "F"))).isSuccessful()) {
